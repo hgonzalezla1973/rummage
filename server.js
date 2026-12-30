@@ -94,7 +94,7 @@ async function sendResendEmail({ to, subject, html, text }) {
     body: JSON.stringify({ from: RESEND_FROM, to: [to], subject, html, text }),
   });
   const data = await r.json();
-  if (!r.ok) throw new Error(data.message || r.statusText);
+  if (!r.ok) throw Object.assign(new Error(data.message || r.statusText), { status: r.status });
   return { ok: true, id: data.id };
 }
 
@@ -4379,7 +4379,7 @@ async function fetchListingsFresh(cacheKey, zip, radiusMi) {
   // construction, so they don't need to go through that pass. Filtered to
   // this search's own radius and to sales that haven't already ended, same
   // as every scraped source effectively is upstream.
-  const userRecs = (await loadUserListings()).filter(isUserListingActive);
+  const userRecs = (await getUserListingsForBrowse()).filter(isUserListingActive);
   for (const rec of userRecs) {
     const distMi = distanceMiles(center.lat, center.lng, rec.lat, rec.lng);
     if (distMi <= radiusMi) all.push(hydrateUserListing(rec, center.lat, center.lng, radiusMi));
@@ -4464,6 +4464,9 @@ app.get('/api/health', (_req, res) => {
     smsMissing: ['TWILIO_ACCOUNT_SID','TWILIO_AUTH_TOKEN','TWILIO_PHONE_NUMBER'].filter(k => !process.env[k]),
     emailConfigured: !!process.env.RESEND_API_KEY,
     anthropicConfigured: !!process.env.ANTHROPIC_API_KEY,
+    storageConfigured: !!(UPSTASH_URL && UPSTASH_TOKEN),
+    storageFailingSince: Object.fromEntries(Object.entries(storageFailures)
+      .map(([kind, f]) => [kind, f && new Date(f.since).toISOString()])),
   });
 });
 
@@ -4485,41 +4488,85 @@ const UPSTASH_URL   = process.env.UPSTASH_REDIS_REST_URL;
 const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
 const SUBSCRIBERS_KEY = 'rummage:subscribers';
 
-async function loadSubscribers() {
-  if (UPSTASH_URL && UPSTASH_TOKEN) {
-    try {
-      const r = await fetch(`${UPSTASH_URL}/get/${SUBSCRIBERS_KEY}`, {
-        headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` },
-      });
-      const data = await r.json();
-      // fetch() only throws on network failure, never on a non-2xx HTTP
-      // response -- a bad token or URL returns normally with an error body,
-      // so that has to be checked explicitly or it fails completely silently.
-      if (!r.ok) { console.error('Upstash load failed:', r.status, JSON.stringify(data)); return []; }
-      return data.result ? JSON.parse(data.result) : [];
-    } catch (err) {
-      console.error('Upstash load failed:', err.message);
-      return [];
-    }
-  }
-  try { return JSON.parse(fs.readFileSync(SUBSCRIBERS_FILE, 'utf8')); } catch { return []; }
+// A failed read must never look like an empty list. It used to: when the
+// database hit its plan limit in Dec 2026, every read came back as [], so the
+// digest silently had nobody to send to -- and any save after such a read
+// would have replaced the real list with a nearly empty one. Loads and saves
+// now throw instead. Routes turn that into a 503 (storageRoute), background
+// jobs log it and try again next time (runStorageJob).
+const storageFailures = { read: null, write: null }; // { since, lastError } while failing
+const STORAGE_ALERT_AFTER_MS = { read: 10 * 60 * 1000, write: 0 }; // reads are polled, so let a blip pass
+const STORAGE_ALERT_REPEAT_MS = 24 * 60 * 60 * 1000;
+let lastStorageAlertAt = 0;
+
+function noteStorageResult(kind, err) {
+  if (!err) { storageFailures[kind] = null; return; }
+  const now = Date.now();
+  const failure = storageFailures[kind] || (storageFailures[kind] = { since: now });
+  failure.lastError = err.message;
+  if (now - failure.since < STORAGE_ALERT_AFTER_MS[kind]) return;
+  if (now - lastStorageAlertAt < STORAGE_ALERT_REPEAT_MS) return;
+  lastStorageAlertAt = now;
+  const text = `Rummage can't ${kind === 'read' ? 'read from' : 'save to'} its database, so daily emails, sign-ups and posted sales aren't working.\n\nError: ${err.message}\n\nCheck the database at https://console.upstash.com. This alert repeats once a day until it's fixed.`;
+  sendResendEmail({
+    to: FEEDBACK_TO_EMAIL,
+    subject: '[Rummage alert] Database problem: daily emails are not going out',
+    html: `<p style="white-space:pre-wrap;font-family:Arial,sans-serif">${digestEscapeHtml(text)}</p>`,
+    text,
+  }).catch(e => {
+    lastStorageAlertAt = 0; // not delivered, so let the next failure try again
+    console.error('Storage alert email failed:', e.message);
+  });
 }
-async function saveSubscribers(list) {
-  if (UPSTASH_URL && UPSTASH_TOKEN) {
-    try {
-      const r = await fetch(UPSTASH_URL, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${UPSTASH_TOKEN}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(['SET', SUBSCRIBERS_KEY, JSON.stringify(list)]),
-      });
-      if (!r.ok) console.error('Upstash save failed:', r.status, await r.text());
-    } catch (err) {
-      console.error('Upstash save failed:', err.message);
-    }
-    return;
+
+async function upstashCommand(kind, command) {
+  try {
+    const r = await fetch(UPSTASH_URL, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${UPSTASH_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(command),
+      signal: AbortSignal.timeout(15000),
+    });
+    // fetch() only throws on network failure, never on a non-2xx response, so
+    // a bad token or an over-limit database has to be checked for explicitly.
+    const body = await r.text();
+    if (!r.ok) throw new Error(`${r.status} ${body.slice(0, 300)}`);
+    const { result } = JSON.parse(body);
+    noteStorageResult(kind, null);
+    return result;
+  } catch (err) {
+    noteStorageResult(kind, err);
+    throw Object.assign(new Error(`Upstash ${kind} failed: ${err.message}`), { storage: true });
   }
-  fs.writeFileSync(SUBSCRIBERS_FILE, JSON.stringify(list, null, 2));
 }
+
+async function loadList(key, file) {
+  if (UPSTASH_URL && UPSTASH_TOKEN) {
+    const result = await upstashCommand('read', ['GET', key]);
+    return result ? JSON.parse(result) : [];
+  }
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (err) { if (err.code === 'ENOENT') return []; throw err; }
+}
+async function saveList(key, file, list) {
+  if (UPSTASH_URL && UPSTASH_TOKEN) { await upstashCommand('write', ['SET', key, JSON.stringify(list)]); return; }
+  fs.writeFileSync(file, JSON.stringify(list, null, 2));
+}
+
+// Express 4 doesn't catch a rejected async handler, so without this a
+// database failure would crash the whole server.
+function storageRoute(handler) {
+  return (req, res) => handler(req, res).catch(err => {
+    console.error(`${req.method} ${req.path} failed:`, err.message);
+    if (!res.headersSent) res.status(503).json({ error: "We couldn't save or load that right now. Please try again later." });
+  });
+}
+function runStorageJob(job) {
+  return () => job().catch(err => console.error(`${job.name} failed:`, err.message));
+}
+
+const loadSubscribers = () => loadList(SUBSCRIBERS_KEY, SUBSCRIBERS_FILE);
+const saveSubscribers = list => saveList(SUBSCRIBERS_KEY, SUBSCRIBERS_FILE, list);
 
 // ── User-posted listings ─────────────────────────────────────────────────────
 // Same Upstash-Redis-with-local-JSON-fallback pattern as subscribers above --
@@ -4536,37 +4583,39 @@ async function saveSubscribers(list) {
 const LISTINGS_FILE = path.join(__dirname, 'user-listings.json');
 const USER_LISTINGS_KEY = 'rummage:user-listings';
 
-async function loadUserListings() {
-  if (UPSTASH_URL && UPSTASH_TOKEN) {
-    try {
-      const r = await fetch(`${UPSTASH_URL}/get/${USER_LISTINGS_KEY}`, {
-        headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` },
-      });
-      const data = await r.json();
-      if (!r.ok) { console.error('Upstash load (listings) failed:', r.status, JSON.stringify(data)); return []; }
-      return data.result ? JSON.parse(data.result) : [];
-    } catch (err) {
-      console.error('Upstash load (listings) failed:', err.message);
-      return [];
-    }
-  }
-  try { return JSON.parse(fs.readFileSync(LISTINGS_FILE, 'utf8')); } catch { return []; }
+// Each record embeds its photos, so this list can be many megabytes. Browsing
+// reads a copy kept in memory (getUserListingsForBrowse) rather than
+// downloading every photo again for every search, which counts against the
+// database's monthly transfer limit. Posting, editing and deleting still start
+// from a fresh load, since they write the whole list back.
+const USER_LISTINGS_TTL_MS = 60 * 60 * 1000;
+const USER_LISTINGS_RETRY_MS = 60 * 1000;
+let userListingsCopy = { list: [], refreshAt: 0 };
+let userListingsLoading = null;
+
+const loadUserListings = () => loadList(USER_LISTINGS_KEY, LISTINGS_FILE);
+function keepUserListingsCopy(list) {
+  userListingsCopy = { list, refreshAt: Date.now() + USER_LISTINGS_TTL_MS };
 }
 async function saveUserListings(list) {
-  if (UPSTASH_URL && UPSTASH_TOKEN) {
-    try {
-      const r = await fetch(UPSTASH_URL, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${UPSTASH_TOKEN}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(['SET', USER_LISTINGS_KEY, JSON.stringify(list)]),
-      });
-      if (!r.ok) console.error('Upstash save (listings) failed:', r.status, await r.text());
-    } catch (err) {
-      console.error('Upstash save (listings) failed:', err.message);
-    }
-    return;
+  await saveList(USER_LISTINGS_KEY, LISTINGS_FILE, list);
+  keepUserListingsCopy(list);
+}
+// Never throws: a database problem shouldn't take down browsing, so it falls
+// back to the last good copy and tries again in a minute.
+async function getUserListingsForBrowse() {
+  if (Date.now() < userListingsCopy.refreshAt) return userListingsCopy.list;
+  if (!userListingsLoading) {
+    userListingsLoading = loadUserListings()
+      .then(keepUserListingsCopy)
+      .catch(err => {
+        console.error('User listings unavailable:', err.message);
+        userListingsCopy.refreshAt = Date.now() + USER_LISTINGS_RETRY_MS;
+      })
+      .finally(() => { userListingsLoading = null; });
   }
-  fs.writeFileSync(LISTINGS_FILE, JSON.stringify(list, null, 2));
+  await userListingsLoading;
+  return userListingsCopy.list;
 }
 
 // Turns a stored user-posted listing into the same shape every scraped
@@ -4602,7 +4651,7 @@ function isUserListingActive(rec) {
 // -> { ok, id, editToken, listing } -- the client stores id+editToken (plus
 // a local copy of `listing`) so it can show/edit/delete this specific
 // listing later without needing to be signed in.
-app.post('/api/my-listings', async (req, res) => {
+app.post('/api/my-listings', storageRoute(async (req, res) => {
   const b = req.body || {};
   const title = (b.title || '').trim();
   const addr  = (b.addr || '').trim();
@@ -4632,21 +4681,21 @@ app.post('/api/my-listings', async (req, res) => {
   await saveUserListings(all);
   invalidateListingsCache();
   res.json({ ok: true, id, editToken, listing: rec });
-});
+}));
 
 // GET /api/my-listings/:id?editToken=... -- used by the edit screen to
 // re-fetch the current server copy (and confirm the caller still holds the
 // right token) before showing editable fields.
-app.get('/api/my-listings/:id', async (req, res) => {
+app.get('/api/my-listings/:id', storageRoute(async (req, res) => {
   const all = await loadUserListings();
   const rec = all.find(l => l.id === req.params.id);
   if (!rec) return res.status(404).json({ error: 'Not found' });
   if (req.query.editToken !== rec.editToken) return res.status(403).json({ error: 'Not authorized' });
   res.json({ ok: true, listing: rec });
-});
+}));
 
 // PATCH /api/my-listings/:id  { editToken, ...fields to change }
-app.patch('/api/my-listings/:id', async (req, res) => {
+app.patch('/api/my-listings/:id', storageRoute(async (req, res) => {
   const all = await loadUserListings();
   const rec = all.find(l => l.id === req.params.id);
   if (!rec) return res.status(404).json({ error: 'Not found' });
@@ -4678,10 +4727,10 @@ app.patch('/api/my-listings/:id', async (req, res) => {
   await saveUserListings(all);
   invalidateListingsCache();
   res.json({ ok: true, listing: rec });
-});
+}));
 
 // DELETE /api/my-listings/:id  { editToken }
-app.delete('/api/my-listings/:id', async (req, res) => {
+app.delete('/api/my-listings/:id', storageRoute(async (req, res) => {
   const all = await loadUserListings();
   const rec = all.find(l => l.id === req.params.id);
   if (!rec) return res.json({ ok: true }); // already gone
@@ -4690,10 +4739,10 @@ app.delete('/api/my-listings/:id', async (req, res) => {
   await saveUserListings(all.filter(l => l.id !== req.params.id));
   invalidateListingsCache();
   res.json({ ok: true });
-});
+}));
 
 // POST /api/subscribe  { email, zip, radiusMi, saleTypes }
-app.post('/api/subscribe', async (req, res) => {
+app.post('/api/subscribe', storageRoute(async (req, res) => {
   const email = (req.body.email || '').trim().toLowerCase();
   if (!email || !/\S+@\S+\.\S+/.test(email)) return res.status(400).json({ error: 'Invalid email' });
 
@@ -4711,25 +4760,31 @@ app.post('/api/subscribe', async (req, res) => {
   }
   await saveSubscribers(subscribers);
   res.json({ ok: true });
-});
+}));
 
 // POST /api/unsubscribe  { email }
-app.post('/api/unsubscribe', async (req, res) => {
+app.post('/api/unsubscribe', storageRoute(async (req, res) => {
   const email = (req.body.email || '').trim().toLowerCase();
   const subscribers = await loadSubscribers();
   const existing = subscribers.find(s => s.email === email);
   if (existing) { existing.active = false; await saveSubscribers(subscribers); }
   res.json({ ok: true });
-});
+}));
 
 // GET /unsubscribe?email=x  — the digest email's footer link goes straight
 // here (not through the app), so this has to work with just a click, no
 // sign-in required, per CAN-SPAM's one-click unsubscribe requirement.
 app.get('/unsubscribe', async (req, res) => {
   const email = (req.query.email || '').trim().toLowerCase();
-  const subscribers = await loadSubscribers();
-  const existing = subscribers.find(s => s.email === email);
-  if (existing) { existing.active = false; await saveSubscribers(subscribers); }
+  let existing;
+  try {
+    const subscribers = await loadSubscribers();
+    existing = subscribers.find(s => s.email === email);
+    if (existing) { existing.active = false; await saveSubscribers(subscribers); }
+  } catch (err) {
+    console.error('Unsubscribe failed:', err.message);
+    return res.status(503).type('html').send("<p>Sorry, we couldn't unsubscribe you just now. Please try this link again later.</p>");
+  }
   res.send(`<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Unsubscribed</title>
   <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700&display=swap" rel="stylesheet"></head>
@@ -4841,7 +4896,7 @@ async function sendApnsPush(deviceToken, { title, body, saleId }) {
 // must never clobber an already-registered pushToken by treating an absent
 // field as "set it to null." Only fields actually present in the body are
 // applied.
-app.post('/api/push/register', async (req, res) => {
+app.post('/api/push/register', storageRoute(async (req, res) => {
   const email = (req.body.email || '').trim().toLowerCase();
   if (!email || !/\S+@\S+\.\S+/.test(email)) return res.status(400).json({ error: 'Invalid email' });
 
@@ -4864,7 +4919,7 @@ app.post('/api/push/register', async (req, res) => {
 
   await saveSubscribers(subscribers);
   res.json({ ok: true });
-});
+}));
 
 // POST /api/push/watch  { email, sale:{id,title,dateLabel,timeLabel} } to add/
 // update a watched sale, or { email, unwatchId } to remove one. A full
@@ -4874,7 +4929,7 @@ app.post('/api/push/register', async (req, res) => {
 // an id alone. Capped at 50 watched sales per subscriber (a user watching
 // more than that is an edge case not worth extra complexity for).
 const WATCHED_SALES_MAX = 50;
-app.post('/api/push/watch', async (req, res) => {
+app.post('/api/push/watch', storageRoute(async (req, res) => {
   const email = (req.body.email || '').trim().toLowerCase();
   if (!email || !/\S+@\S+\.\S+/.test(email)) return res.status(400).json({ error: 'Invalid email' });
 
@@ -4896,12 +4951,12 @@ app.post('/api/push/watch', async (req, res) => {
 
   await saveSubscribers(subscribers);
   res.json({ ok: true });
-});
+}));
 
 // POST /api/push/test  { email }  -- manual send, proves the pipeline works
 // end-to-end. Mirrors /api/send-digest-now's shape: no auth beyond already
 // being a known subscriber with a registered token.
-app.post('/api/push/test', async (req, res) => {
+app.post('/api/push/test', storageRoute(async (req, res) => {
   const email = (req.body.email || '').trim().toLowerCase();
   const subscribers = await loadSubscribers();
   const sub = subscribers.find(s => s.email === email);
@@ -4913,7 +4968,7 @@ app.post('/api/push/test', async (req, res) => {
     console.error('APNs send failed:', err.message);
     res.status(502).json({ error: err.message });
   }
-});
+}));
 
 // Whether a listing's display date label ("Sat, Jul 4" or a range like
 // "Sat, Jul 4 – Sun, Jul 5") includes today. Mirrors the parsing the
@@ -5290,6 +5345,8 @@ ${moreSection}
 </html>`;
 }
 
+// Returns 'sent', 'no-sales', 'rejected' (Resend refused the address, so
+// retrying is pointless) or 'failed' (worth another try later).
 async function sendDigestToSubscriber(sub) {
   try {
     const all = await getListingsForZip(sub.zip, sub.radiusMi);
@@ -5297,7 +5354,7 @@ async function sendDigestToSubscriber(sub) {
     const todays = all
       .filter(l => saleTouchesToday(l.dateLabel) && (activeTypes.length === 0 || activeTypes.includes(l.type)))
       .sort((a, b) => (a.distanceMi ?? 999) - (b.distanceMi ?? 999));
-    if (!todays.length) { console.log(`  Digest: no sales today for ${sub.email}, skipping send`); return; }
+    if (!todays.length) { console.log(`  Digest: no sales today for ${sub.email}, skipping send`); return 'no-sales'; }
 
     await sendResendEmail({
       to: sub.email,
@@ -5306,39 +5363,69 @@ async function sendDigestToSubscriber(sub) {
       text: todays.map(l => `${l.title} — ${[l.dateLabel,l.timeLabel,l.address||l.neighborhood].filter(Boolean).join(' · ')}`).join('\n'),
     });
     console.log(`  Digest sent to ${sub.email} (${todays.length} sales)`);
+    return 'sent';
   } catch (err) {
     console.error(`  Digest failed for ${sub.email}:`, err.message);
+    return err.status === 400 || err.status === 422 ? 'rejected' : 'failed';
   }
 }
 
-const DIGEST_SEND_HOUR = 8; // local server time
+// Rummage's hosting runs on UTC, so the send time is pinned to a real
+// timezone. A failed send is retried on each half-hourly check until the
+// window closes.
+const DIGEST_TIMEZONE = 'America/Los_Angeles';
+const DIGEST_SEND_HOUR = 8;
+const DIGEST_LAST_HOUR = 11;
+function digestLocalTime(now) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone: DIGEST_TIMEZONE, hourCycle: 'h23',
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit',
+  }).formatToParts(now).map(p => [p.type, p.value]));
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, hour: Number(parts.hour) };
+}
+
+// email → date handled. Backs up lastSentDate, so nobody gets a second copy
+// if saving that date fails or another job's save overwrites it.
+const digestHandled = new Map();
+let digestRunning = false;
 async function runDailyDigestIfDue() {
-  const now = new Date();
-  if (now.getHours() !== DIGEST_SEND_HOUR) return;
+  const { date: todayStr, hour } = digestLocalTime(new Date());
+  if (digestRunning || hour < DIGEST_SEND_HOUR || hour > DIGEST_LAST_HOUR) return;
 
-  const todayStr = now.toISOString().slice(0, 10);
-  const subscribers = await loadSubscribers();
-  const due = subscribers.filter(s => s.active && s.lastSentDate !== todayStr);
-  if (!due.length) return;
+  digestRunning = true;
+  try {
+    const due = (await loadSubscribers()).filter(s =>
+      s.active && s.lastSentDate !== todayStr && digestHandled.get(s.email) !== todayStr);
+    if (!due.length) return;
 
-  console.log(`\n📬 Running daily digest for ${due.length} subscriber(s)...`);
-  for (const sub of due) {
-    await sendDigestToSubscriber(sub);
-    sub.lastSentDate = todayStr;
+    console.log(`\n📬 Running daily digest for ${due.length} subscriber(s)...`);
+    const handled = new Set();
+    for (const sub of due) {
+      if (await sendDigestToSubscriber(sub) === 'failed') continue;
+      digestHandled.set(sub.email, todayStr);
+      handled.add(sub.email);
+    }
+    if (!handled.size) return;
+    // Sending takes a while, so stamp a fresh copy rather than writing back
+    // the old one over any sign-ups that arrived in the meantime.
+    const latest = await loadSubscribers();
+    for (const sub of latest) if (handled.has(sub.email)) sub.lastSentDate = todayStr;
+    await saveSubscribers(latest);
+  } finally {
+    digestRunning = false;
   }
-  await saveSubscribers(subscribers);
 }
-setInterval(runDailyDigestIfDue, 30 * 60 * 1000); // check twice an hour
+setInterval(runStorageJob(runDailyDigestIfDue), 30 * 60 * 1000); // check twice an hour
 
 // POST /api/send-digest-now  { email }  — manual trigger for testing, bypasses the hour/lastSentDate gate
-app.post('/api/send-digest-now', async (req, res) => {
+app.post('/api/send-digest-now', storageRoute(async (req, res) => {
   const email = (req.body.email || '').trim().toLowerCase();
   const subscribers = await loadSubscribers();
   const sub = subscribers.find(s => s.email === email);
   if (!sub) return res.status(404).json({ error: 'Not subscribed' });
-  await sendDigestToSubscriber(sub);
-  res.json({ ok: true });
-});
+  const result = await sendDigestToSubscriber(sub);
+  res.status(result === 'failed' || result === 'rejected' ? 502 : 200).json({ ok: result === 'sent', result });
+}));
 
 // GET /api/digest-preview?zip=X&radiusMi=Y — renders the digest HTML
 // without sending an email, for debugging what a subscriber would see.
@@ -5408,13 +5495,13 @@ async function runNewSaleNotifications() {
   }
   if (touched) await saveSubscribers(subscribers);
 }
-setInterval(runNewSaleNotifications, 30 * 60 * 1000);
+setInterval(runStorageJob(runNewSaleNotifications), 30 * 60 * 1000);
 
 // POST /api/push/check-new-sales — manual trigger for testing, bypasses the interval wait.
-app.post('/api/push/check-new-sales', async (req, res) => {
+app.post('/api/push/check-new-sales', storageRoute(async (req, res) => {
   await runNewSaleNotifications();
   res.json({ ok: true });
-});
+}));
 
 // ── Push trigger: interest-tag match ────────────────────────────────────────
 // Every scraped listing already gets tagged (up to 6 tags) against the same
@@ -5469,13 +5556,13 @@ async function runInterestMatchNotifications() {
   }
   if (touched) await saveSubscribers(subscribers);
 }
-setInterval(runInterestMatchNotifications, 30 * 60 * 1000);
+setInterval(runStorageJob(runInterestMatchNotifications), 30 * 60 * 1000);
 
 // POST /api/push/check-interests — manual trigger for testing, bypasses the interval wait.
-app.post('/api/push/check-interests', async (req, res) => {
+app.post('/api/push/check-interests', storageRoute(async (req, res) => {
   await runInterestMatchNotifications();
   res.json({ ok: true });
-});
+}));
 
 // ── Push trigger: sale starting soon ────────────────────────────────────────
 // Tighter cadence than the other two jobs -- timing precision matters more
@@ -5514,13 +5601,13 @@ async function runSaleStartingSoonIfDue() {
   }
   if (touched) await saveSubscribers(subscribers);
 }
-setInterval(runSaleStartingSoonIfDue, 5 * 60 * 1000);
+setInterval(runStorageJob(runSaleStartingSoonIfDue), 5 * 60 * 1000);
 
 // POST /api/push/check-reminders — manual trigger for testing, bypasses the interval wait.
-app.post('/api/push/check-reminders', async (req, res) => {
+app.post('/api/push/check-reminders', storageRoute(async (req, res) => {
   await runSaleStartingSoonIfDue();
   res.json({ ok: true });
-});
+}));
 
 // ── Start ─────────────────────────────────────────────────────────────────────
 app.listen(PORT, () => {
