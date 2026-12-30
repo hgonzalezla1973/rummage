@@ -4588,7 +4588,7 @@ const USER_LISTINGS_KEY = 'rummage:user-listings';
 // downloading every photo again for every search, which counts against the
 // database's monthly transfer limit. Posting, editing and deleting still start
 // from a fresh load, since they write the whole list back.
-const USER_LISTINGS_TTL_MS = 60 * 60 * 1000;
+const USER_LISTINGS_TTL_MS = 12 * 60 * 60 * 1000;
 const USER_LISTINGS_RETRY_MS = 60 * 1000;
 let userListingsCopy = { list: [], refreshAt: 0 };
 let userListingsLoading = null;
